@@ -326,17 +326,52 @@ function seedFrom(label) {
     h = (Math.imul(h, 31) + label.charCodeAt(i)) | 0;
   return h >>> 0;
 }
-// A pseudo-random value in [min, max), stable for a given (seriesName, calendar date) pair,
-// with a gentle Mon-Fri-busier/weekend-quieter wobble so cost/usage mock series don't look
-// like flat noise. Seeded off the actual calendar date, NOT a range-relative day index —
-// two equal-length ranges (e.g. "this period" vs "previous period") each count days from 0,
-// so seeding off that index would make every period look byte-identical to every other
-// same-length period, current vs. previous included.
+// A pseudo-random value in [min, max), stable for a given (seriesName, calendar date) pair.
+// Pure noise only — no weekday/trend shaping here, since callers use this both for actual
+// per-day magnitudes (which want that shaping, via mockWeekendFactor/mockTrendFactor below)
+// and for relative weights/ratios that shouldn't have it applied a second time on top of
+// whatever base they're distributed across. Seeded off the actual calendar date, NOT a
+// range-relative day index — two equal-length ranges (e.g. "this period" vs "previous
+// period") each count days from 0, so seeding off that index would make every period look
+// byte-identical to every other same-length period, current vs. previous included.
 function mockDailyValue(seriesName, dayIndex, min, max, dateIso) {
   const rand = mulberry32(seedFrom(`${seriesName}:${dateIso.slice(0, 10)}`))();
+  return min + rand * (max - min);
+}
+
+// Nobody's prompting on a Saturday or Sunday — demo spend/usage should read as essentially
+// flat on weekends, not just "a bit quieter". A small residual (not exactly 0) still gets
+// through: scheduled jobs, the odd person checking in.
+function mockWeekendFactor(dateIso) {
   const weekday = new Date(dateIso).getUTCDay();
-  const weekendDip = weekday === 0 || weekday === 6 ? 0.6 : 1;
-  return (min + rand * (max - min)) * weekendDip;
+  return weekday === 0 || weekday === 6 ? 0.06 : 1;
+}
+
+// The org's AI spend/usage has grown steadily over the trailing year — demo data should read
+// as a flat climb (with day-to-day noise layered on top by the caller), not a flat line, so a
+// wide date range (6 months, 1 year) visibly trends up while a short one (a week, a month)
+// mostly just shows noise around wherever that climb currently sits. Compounding (exponential)
+// in "days ago", clamped at TREND_WINDOW_DAYS so a range older than a year doesn't keep
+// shrinking forever.
+const TREND_WINDOW_DAYS = 365;
+// relative level ~1 year ago, vs. 1.0 today. 0.4 (a 2.5x year-over-year climb) read as
+// basically flat month-to-month on a 6-month/1-year view — the day-to-day noise in each
+// month's total (see mockDailyValue's range at each call site) was the same order of
+// magnitude as one month's worth of trend, so adjacent months would often tie or dip. A
+// steeper climb (~6.7x year-over-year, compounding) makes each month's step clearly outrun
+// that noise, and a compounding curve (vs. a straight line) keeps the recent months growing
+// fast instead of flattening out. Calibrated together with the cost_total / oai_total /
+// usage_uncached ranges below so that Overall (Claude + ChatGPT) spend lands on ~$13.0k for
+// July and ~$21,345 for November (as of 2026-12-18; the exact figures drift slowly as the
+// "today" anchor moves).
+const TREND_FLOOR = 0.168;
+function mockTrendFactor(dateIso) {
+  // "Today" is pinned to the start of the current UTC day (not the live clock) so the
+  // calibrated monthly totals stay put for a whole day instead of sliding ~$1-2 an hour.
+  const todayUtc = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+  const daysAgo = (todayUtc - new Date(dateIso).getTime()) / DAY_MS;
+  const t = Math.min(1, Math.max(0, daysAgo) / TREND_WINDOW_DAYS);
+  return Math.pow(TREND_FLOOR, t);
 }
 
 // ---- Demo mode: mock data ----------------------------------------------------------------
@@ -414,18 +449,26 @@ function mockRecentWeekBoost(combo, dateIso) {
 function mockCostReportBuckets(startingAt, endingAt, groupBy) {
   const combos = mockDimensionCombos(groupBy);
   return mockDaysInRange(startingAt, endingAt).map(({ dateIso, dayIndex }) => {
-    const dayTotal = mockDailyValue("cost_total", dayIndex, 250, 850, dateIso);
-    const results = combos.map((combo) => {
+    // Deliberately narrow: about +/-8% around the mean (max/min ~1.17), because a working
+    // week's spend should look steady day to day (weekends are handled by mockWeekendFactor).
+    // A wide independent-per-day spread would also average out to real month-to-month noise
+    // comparable to TREND_FLOOR's own monthly step, burying the trend; see TREND_FLOOR.
+    const dayTotal =
+      mockDailyValue("cost_total", dayIndex, 820, 958, dateIso) *
+      mockTrendFactor(dateIso) *
+      mockWeekendFactor(dateIso);
+    // Each combo's share of the day is a noisy weight, normalized so the shares always sum
+    // to 1 — the day's total is exactly dayTotal however many combos a caller groups by
+    // (otherwise 9 independent weights add ~±10% of extra day-to-day noise to the total, on
+    // top of the deliberately narrow dayTotal range).
+    const weights = combos.map((combo) =>
+      mockDailyValue(`cost_combo:${JSON.stringify(combo)}`, dayIndex, 0.4, 1.4, dateIso),
+    );
+    const weightSum = weights.reduce((a, w) => a + w, 0);
+    const results = combos.map((combo, i) => {
       const label = JSON.stringify(combo);
-      const weight = mockDailyValue(
-        `cost_combo:${label}`,
-        dayIndex,
-        0.4,
-        1.4,
-        dateIso,
-      );
       const amountDollars =
-        (dayTotal / combos.length) * weight * mockRecentWeekBoost(combo, dateIso);
+        dayTotal * (weights[i] / weightSum) * mockRecentWeekBoost(combo, dateIso);
       const requests = Math.max(
         1,
         Math.round(
@@ -454,13 +497,10 @@ function mockUsageReportBuckets(startingAt, endingAt, groupBy) {
     const results = combos.map((combo) => {
       const label = JSON.stringify(combo);
       const uncached = Math.round(
-        mockDailyValue(
-          `usage_uncached:${label}`,
-          dayIndex,
-          200000,
-          900000,
-          dateIso,
-        ) / combos.length,
+        (mockDailyValue(`usage_uncached:${label}`, dayIndex, 820000, 960000, dateIso) /
+          combos.length) *
+          mockTrendFactor(dateIso) *
+          mockWeekendFactor(dateIso),
       );
       const cacheRead = Math.round(
         uncached *
@@ -502,17 +542,22 @@ const MOCK_PEOPLE = [
 
 // Already in the final per-person shape fetchUserCostsChunk itself returns (its own
 // toDollars mapping happens after the real fetch, so mocking here returns dollars directly).
+// Summed day-by-day (not one flat rate × day count) so a person's total over a wide range
+// carries the same growth-over-the-year/quiet-weekends shape as the daily charts, instead of
+// just scaling linearly with the number of days picked.
 function mockUserCostRows(startingAt, endingAt) {
-  const days = Math.max(
-    1,
-    (new Date(endingAt).getTime() - new Date(startingAt).getTime()) / DAY_MS,
-  );
+  const days = mockDaysInRange(startingAt, endingAt);
   return MOCK_PEOPLE.map((p, i) => {
-    const dailyRate = 3 + i * 2.2;
-    const factor =
-      0.7 +
-      mulberry32(seedFrom(`person_cost:${p.email}:${startingAt}`))() * 0.6;
-    const amount = dailyRate * days * factor;
+    const baseDailyRate = 3 + i * 2.2;
+    let amount = 0;
+    for (const { dateIso } of days) {
+      const noise =
+        0.7 +
+        mulberry32(seedFrom(`person_cost:${p.email}:${dateIso.slice(0, 10)}`))() *
+          0.6;
+      amount +=
+        baseDailyRate * noise * mockTrendFactor(dateIso) * mockWeekendFactor(dateIso);
+    }
     return {
       name: p.name,
       email: p.email,
@@ -524,17 +569,22 @@ function mockUserCostRows(startingAt, endingAt) {
 }
 
 // Already in the final Map<email, {...}> shape fetchUserUsageTotalsChunk itself returns.
+// Same day-by-day summation as mockUserCostRows, and for the same reason.
 function mockUserUsageRows(startingAt, endingAt) {
-  const days = Math.max(
-    1,
-    (new Date(endingAt).getTime() - new Date(startingAt).getTime()) / DAY_MS,
-  );
+  const days = mockDaysInRange(startingAt, endingAt);
   const byEmail = new Map();
   MOCK_PEOPLE.forEach((p, i) => {
-    const factor =
-      0.7 +
-      mulberry32(seedFrom(`person_usage:${p.email}:${startingAt}`))() * 0.6;
-    const totalTokens = Math.round((5000 + i * 3000) * days * factor);
+    const baseDailyTokens = 5000 + i * 3000;
+    let totalTokens = 0;
+    for (const { dateIso } of days) {
+      const noise =
+        0.7 +
+        mulberry32(seedFrom(`person_usage:${p.email}:${dateIso.slice(0, 10)}`))() *
+          0.6;
+      totalTokens +=
+        baseDailyTokens * noise * mockTrendFactor(dateIso) * mockWeekendFactor(dateIso);
+    }
+    totalTokens = Math.round(totalTokens);
     byEmail.set(p.email, {
       cacheReadInputTokens: Math.round(totalTokens * 0.4),
       totalTokens,
@@ -550,18 +600,15 @@ function mockOpenAiCostBuckets(startingAtUnix, endingAtUnix, groupBy) {
   let dayIndex = 0;
   while (t < endingAtUnix) {
     const dateIso = new Date(t * 1000).toISOString();
+    const dayFactor = mockTrendFactor(dateIso) * mockWeekendFactor(dateIso);
     let results;
     if (groupBy?.includes("user_id")) {
       results = MOCK_PEOPLE.map((p) => ({
         user_email: p.email,
         amount: {
-          value: mockDailyValue(
-            `oai_user:${p.email}`,
-            dayIndex,
-            1,
-            12,
-            dateIso,
-          ),
+          value:
+            mockDailyValue(`oai_user:${p.email}`, dayIndex, 1, 12, dateIso) *
+            dayFactor,
         },
       }));
     } else if (groupBy?.includes("project_id")) {
@@ -574,13 +621,9 @@ function mockOpenAiCostBuckets(startingAtUnix, endingAtUnix, groupBy) {
         project_id: proj.id,
         project_name: proj.name,
         amount: {
-          value: mockDailyValue(
-            `oai_project:${proj.id}`,
-            dayIndex,
-            5,
-            60,
-            dateIso,
-          ),
+          value:
+            mockDailyValue(`oai_project:${proj.id}`, dayIndex, 5, 60, dateIso) *
+            dayFactor,
         },
       }));
     } else if (groupBy?.includes("line_item")) {
@@ -594,13 +637,14 @@ function mockOpenAiCostBuckets(startingAtUnix, endingAtUnix, groupBy) {
         tokenTypes.map((tokenType) => ({
           line_item: `${model}, ${tokenType}`,
           amount: {
-            value: mockDailyValue(
-              `oai_lineitem:${model}:${tokenType}`,
-              dayIndex,
-              1,
-              40,
-              dateIso,
-            ),
+            value:
+              mockDailyValue(
+                `oai_lineitem:${model}:${tokenType}`,
+                dayIndex,
+                1,
+                40,
+                dateIso,
+              ) * dayFactor,
           },
         })),
       );
@@ -608,7 +652,7 @@ function mockOpenAiCostBuckets(startingAtUnix, endingAtUnix, groupBy) {
       results = [
         {
           amount: {
-            value: mockDailyValue("oai_total", dayIndex, 80, 320, dateIso),
+            value: mockDailyValue("oai_total", dayIndex, 257, 300, dateIso) * dayFactor,
           },
         },
       ];
@@ -628,7 +672,9 @@ function mockOpenAiUsageBuckets(startingAtUnix, endingAtUnix) {
   while (t < endingAtUnix) {
     const dateIso = new Date(t * 1000).toISOString();
     const requests = Math.round(
-      mockDailyValue("oai_requests", dayIndex, 400, 1600, dateIso),
+      mockDailyValue("oai_requests", dayIndex, 920, 1080, dateIso) *
+        mockTrendFactor(dateIso) *
+        mockWeekendFactor(dateIso),
     );
     buckets.push({
       start_time: t,

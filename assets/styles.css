@@ -836,6 +836,9 @@
         cursor: default;
         color: var(--text-primary);
       }
+      #overviewLegend button.legend-item {
+        cursor: pointer;
+      }
       #overviewLegend .legend-key {
         width: 10px;
         height: 10px;

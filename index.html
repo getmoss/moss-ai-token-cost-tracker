@@ -1034,7 +1034,7 @@
           skills: false,
           investigation: false,
         },
-        overview: { metric: "spend", grouping: "daily" },
+        overview: { metric: "spend", grouping: "daily", hiddenProviders: new Set() },
       };
 
       // Tables long enough to warrant a "See all" toggle collapse to this
@@ -3493,16 +3493,32 @@
         return { ...applyOverviewGrouping(labels, series, { sum: true }), format };
       }
 
-      function renderOverviewLegend(series) {
+      // `series` is the full set for the current metric (including any hidden ones, so their
+      // toggle still renders) and `hidden` is state.overview.hiddenProviders. A single-series
+      // metric (Adoption) renders a plain, non-interactive legend — there's nothing to toggle.
+      function renderOverviewLegend(series, hidden) {
         const legend = document.getElementById("overviewLegend");
         legend.innerHTML = "";
+        const toggleable = series.length > 1;
         for (const s of series) {
-          const item = document.createElement("span");
+          const item = document.createElement(toggleable ? "button" : "span");
           item.className = "legend-item";
+          if (toggleable) {
+            item.type = "button";
+            item.setAttribute("aria-pressed", String(!hidden.has(s.name)));
+          }
           const key = document.createElement("i");
           key.className = "legend-key";
           key.style.background = s.color;
           item.append(key, document.createTextNode(s.name));
+          if (toggleable) {
+            item.addEventListener("click", () => {
+              const visibleCount = series.filter((x) => !hidden.has(x.name)).length;
+              if (hidden.has(s.name)) hidden.delete(s.name);
+              else if (visibleCount > 1) hidden.add(s.name);
+              renderOverviewChart();
+            });
+          }
           legend.appendChild(item);
         }
       }
@@ -3511,8 +3527,10 @@
         const metric = state.overview.metric;
         document.getElementById("overviewChartTitle").textContent =
           overviewChartTitle(metric);
-        const { labels, series, format } = overviewSeriesForMetric(metric);
-        renderOverviewLegend(series);
+        const { labels, series: allSeries, format } = overviewSeriesForMetric(metric);
+        const hidden = state.overview.hiddenProviders;
+        renderOverviewLegend(allSeries, hidden);
+        const series = allSeries.filter((s) => !hidden.has(s.name));
 
         const svg = document.getElementById("overviewChart");
         svg.innerHTML = "";
